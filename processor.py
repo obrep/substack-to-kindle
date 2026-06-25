@@ -335,18 +335,33 @@ def download_images(html: str, image_dir: Path, html_dir: Path):
     return str(soup), first_image
 
 
+def _load_font(size: int) -> ImageFont.FreeTypeFont:
+    candidates = [
+        # macOS: Arial Bold
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        # Linux (fonts-liberation): Liberation Sans Bold (metrically identical to Arial Bold)
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    ]
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    return ImageFont.load_default(size=size)
+
+
 def generate_cover(title: str, author: str, article_image: Path, output_path: Path):
     """Generate a cover image with title (top), article image (middle), author (bottom)."""
     WIDTH, HEIGHT = 1200, 1600
-    MARGIN = 60
+    MARGIN = 70
     TEXT_AREA_W = WIDTH - 2 * MARGIN
 
     cover = Image.new("RGB", (WIDTH, HEIGHT), "#ffffff")
     draw = ImageDraw.Draw(cover)
 
-    # Try to load a good font, fall back to default
-    font_title = ImageFont.load_default(size=52)
-    font_author = ImageFont.load_default(size=36)
+    font_title = _load_font(72)
+    font_author = _load_font(68)
 
     # Draw title at top — word-wrap manually
     def wrap_text(text, font, max_width):
@@ -380,19 +395,19 @@ def generate_cover(title: str, author: str, article_image: Path, output_path: Pa
         draw.text(
             ((WIDTH - line_w) / 2, title_y), line, fill="#1a1a1a", font=font_title
         )
-        title_y += 64
+        title_y += 88
     title_y += 20
 
     # Draw author at bottom
     author_lines = wrap_text(author, font_author, TEXT_AREA_W)
-    author_h = len(author_lines) * 48
+    author_h = len(author_lines) * 84
     author_y = HEIGHT - MARGIN - author_h
     for line in author_lines:
         line_w = draw.textlength(line, font=font_author)
         draw.text(
-            ((WIDTH - line_w) / 2, author_y), line, fill="#555555", font=font_author
+            ((WIDTH - line_w) / 2, author_y), line, fill="#1a1a1a", font=font_author
         )
-        author_y += 48
+        author_y += 84
 
     # Place article image in the middle area
     img_top = title_y + 20

@@ -4,7 +4,7 @@ WORKDIR /app
 COPY pyproject.toml .
 RUN pip install --no-cache-dir .
 COPY processor.py .
-RUN mkdir -p /data/epubs
-RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app /data
+# Default non-root user for plain `docker run`; docker-compose overrides it with PUID/PGID.
+RUN useradd -m -u 1000 appuser && mkdir -p /app/output && chown appuser:appuser /app/output
 USER appuser
 CMD ["python", "-u", "processor.py", "--daemon", "--kindle", "--output-dir", "/app/output"]

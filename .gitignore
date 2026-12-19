@@ -5,3 +5,5 @@ data/
 __pycache__/
 *.pyc
 .claude/
+*.tar
+.DS_Store

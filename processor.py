@@ -676,7 +676,7 @@ def is_substack_email(msg) -> bool:
         return False
 
     # Filter out transactional emails
-    if "your payment receipt" in subject:
+    if "your payment receipt" in subject or "verification code" in subject:
         return False
 
     return True

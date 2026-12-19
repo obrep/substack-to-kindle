@@ -19,8 +19,11 @@ over Wi-Fi, and deletes EPUBs older than RETENTION_DAYS.
 
 import argparse
 import email
+import email.header
+import email.utils
 import functools
 import hashlib
+import json
 import imaplib
 import logging
 import os
@@ -29,13 +32,15 @@ import shutil
 import smtplib
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -72,7 +77,9 @@ class Config:
     email_password: str = ""
     kindle_email: str = ""
     check_interval: int = 300
-    epub_dir: Path = Path("/data/epubs")
+    lookback_days: int = 7  # daemon re-checks this window; state file prevents repeats
+    max_attempts: int = 3  # per email: conversions and Kindle sends
+    alert_email: str = ""  # where failure alerts go (default: EMAIL_ADDRESS)
     feed_port: int = 0  # 0 = don't serve an OPDS feed
     feed_title: str = "Newsletters"
     feed_max_entries: int = 30
@@ -89,7 +96,9 @@ class Config:
             email_password=os.environ.get("EMAIL_PASSWORD", ""),
             kindle_email=os.environ.get("KINDLE_EMAIL", ""),
             check_interval=int(os.environ.get("CHECK_INTERVAL", "300")),
-            epub_dir=Path(os.environ.get("EPUB_DIR", "/data/epubs")),
+            lookback_days=int(os.environ.get("LOOKBACK_DAYS", "7")),
+            max_attempts=int(os.environ.get("MAX_ATTEMPTS", "3")),
+            alert_email=os.environ.get("ALERT_EMAIL", ""),
             feed_port=int(os.environ.get("FEED_PORT", "0")),
             feed_title=os.environ.get("FEED_TITLE", "Newsletters"),
             feed_max_entries=int(os.environ.get("FEED_MAX_ENTRIES", "30")),
@@ -129,8 +138,7 @@ class SubstackCleaner:
         for img in list(self.soup.find_all("img")):
             src = img.get("src", "")
             alt = img.get("alt", "")
-            style = img.get("style", "")
-            if "height:1px" in style or "width:1px" in style:
+            if is_tracking_pixel(img):
                 img.decompose()
                 continue
             img.attrs = {}
@@ -215,6 +223,13 @@ class SubstackCleaner:
 {body_content}
 </body>
 </html>"""
+
+
+def is_tracking_pixel(img) -> bool:
+    style = (img.get("style", "") or "").replace(" ", "").lower()
+    if "height:1px" in style or "width:1px" in style or "height:0" in style:
+        return True
+    return any(str(img.get(attr, "")).strip() in ("0", "1", "1px") for attr in ("width", "height"))
 
 
 def clean_substack_html(html: str, title: str = "Newsletter") -> str:
@@ -351,41 +366,73 @@ CONTENT_TYPE_TO_EXT = {
 }
 
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+IMAGE_WIDTH = 800  # plenty for e-ink screens; Substack serves w_1456 by default
+
+
+def shrink_substack_image_url(url: str) -> str:
+    """Ask substackcdn for a narrower variant (w_1456 -> w_800)."""
+    if "substackcdn.com/image/fetch/" not in url:
+        return url
+    return re.sub(
+        r"(?<=[/,])w_(\d+)(?=[,/])",
+        lambda m: f"w_{min(int(m.group(1)), IMAGE_WIDTH)}",
+        url,
+        count=1,
+    )
+
+
+def _fetch_image(src: str):
+    req = urllib.request.Request(
+        shrink_substack_image_url(src), headers={"User-Agent": "Mozilla/5.0"}
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = resp.read(MAX_IMAGE_BYTES + 1)
+        content_type = resp.headers.get("Content-Type", "").split(";")[0].strip()
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image larger than {MAX_IMAGE_BYTES} bytes")
+    return data, content_type
+
+
 def download_images(html: str, image_dir: Path, html_dir: Path):
-    """Download remote images to local files and rewrite src to relative paths.
-    Returns (modified_html, first_image_path_or_None)."""
+    """Download remote images (in parallel) to local files and rewrite src to
+    relative paths. Returns (modified_html, first_image_path_or_None)."""
     image_dir.mkdir(parents=True, exist_ok=True)
     soup = BeautifulSoup(html, "html.parser")
     rel_path = os.path.relpath(image_dir, html_dir)
-    first_image = None
 
+    imgs = []
     for img in soup.find_all("img"):
-        src = img.get("src", "")
-        if not src or not src.startswith("http"):
-            continue
-
-        style = img.get("style", "")
-        if "height:1px" in style or "width:1px" in style:
+        if is_tracking_pixel(img):
             img.decompose()
-            continue
+        elif (img.get("src") or "").startswith("http"):
+            imgs.append(img)
 
-        url_hash = hashlib.md5(src.encode()).hexdigest()[:12]
+    srcs = list(dict.fromkeys(img["src"] for img in imgs))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {src: pool.submit(_fetch_image, src) for src in srcs}
+
+    local = {}
+    for src, fut in futures.items():
         try:
-            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
-            resp = urllib.request.urlopen(req, timeout=15)
-            data = resp.read()
-            content_type = resp.headers.get("Content-Type", "").split(";")[0].strip()
-            ext = CONTENT_TYPE_TO_EXT.get(content_type, ".jpg")
-            local_name = f"{url_hash}{ext}"
-            local_path = image_dir / local_name
-            local_path.write_bytes(data)
-            img["src"] = f"{rel_path}/{local_name}"
-            if first_image is None:
-                first_image = local_path
-            logger.info(f"Downloaded image: {local_name} ({len(data)} bytes)")
+            data, content_type = fut.result()
         except Exception as e:
             logger.warning(f"Failed to download image: {e}")
+            continue
+        ext = CONTENT_TYPE_TO_EXT.get(content_type, ".jpg")
+        local_path = image_dir / f"{hashlib.md5(src.encode()).hexdigest()[:12]}{ext}"
+        local_path.write_bytes(data)
+        local[src] = local_path
+    logger.info(f"Downloaded {len(local)}/{len(srcs)} images")
+
+    first_image = None
+    for img in imgs:
+        path = local.get(img["src"])
+        if path is None:
             img.decompose()
+            continue
+        img["src"] = f"{rel_path}/{path.name}"
+        first_image = first_image or path
 
     return str(soup), first_image
 
@@ -648,17 +695,40 @@ class FeedRequestHandler(SimpleHTTPRequestHandler):
         ".xml": OPDS_ACQ_TYPE,
     }
 
-    def do_GET(self):
+    health = None  # callable -> (ok, message); set by start_feed_server
+
+    def _allowed(self) -> bool:
         if self.path.split("?")[0] in ("/", "/opds", "/opds/"):
             self.path = "/" + FEED_FILE
         name = urllib.parse.unquote(self.path.split("?")[0]).lstrip("/")
-        if "/" in name or not (name == FEED_FILE or name.endswith(".epub")):
+        if "/" in name or name.startswith(".") or not (
+            name == FEED_FILE or name.endswith(".epub")
+        ):
             self.send_error(404)
-            return
-        super().do_GET()
+            return False
+        return True
+
+    def _health(self, with_body: bool):
+        ok, message = self.health() if self.health else (True, "ok")
+        body = (message + "\n").encode()
+        self.send_response(200 if ok else 503)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if with_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/health":
+            return self._health(with_body=True)
+        if self._allowed():
+            super().do_GET()
 
     def do_HEAD(self):
-        self.do_GET()
+        if self.path.split("?")[0] == "/health":
+            return self._health(with_body=False)
+        if self._allowed():
+            super().do_HEAD()
 
     def list_directory(self, path):
         self.send_error(404)
@@ -668,7 +738,8 @@ class FeedRequestHandler(SimpleHTTPRequestHandler):
         logger.info("feed %s - %s" % (self.address_string(), format % args))
 
 
-def start_feed_server(output_dir: Path, port: int):
+def start_feed_server(output_dir: Path, port: int, health=None):
+    FeedRequestHandler.health = staticmethod(health) if health else None
     handler = functools.partial(FeedRequestHandler, directory=str(output_dir))
     server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -732,48 +803,167 @@ TRANSACTIONAL_SUBJECTS = (
 )
 
 
+
+
 def make_filename(parsed: ParsedEmail) -> str:
-    safe_title = re.sub(r"[^\w\s-]", "", parsed.subject)[:50].strip()
-    return safe_title
+    """Readable, collision-free base name: '<title> - <6-char id hash>'."""
+    safe_title = re.sub(r"[^\w\s-]", "", parsed.subject)
+    safe_title = re.sub(r"\s+", " ", safe_title).strip()[:60].strip() or "Newsletter"
+    suffix = hashlib.sha1(parsed.message_id.encode()).hexdigest()[:6]
+    return f"{safe_title} - {suffix}"
 
 
 def process_to_epub(parsed: ParsedEmail, output_dir: Path):
-    """Clean, download images, convert to EPUB. Returns EPUB path or None."""
+    """Clean, download images, convert to EPUB. The EPUB is built in a temp dir
+    and moved into output_dir only when complete, with mtime = email date.
+    Returns the EPUB path or None."""
     if not parsed.html_content:
         return None
 
     clean_html = clean_substack_html(parsed.html_content, parsed.subject)
     filename_base = make_filename(parsed)
-
-    # Download images
-    image_dir = output_dir / f"{filename_base}_images"
-    clean_html, cover_image = download_images(clean_html, image_dir, output_dir)
-
-    # Write HTML for Calibre
-    html_path = output_dir / f"{filename_base}.html"
-    html_path.write_text(clean_html, encoding="utf-8")
-
-    # Generate cover
-    cover_path = output_dir / f"{filename_base}_cover.jpg"
-    generate_cover(parsed.subject, parsed.author, cover_image, cover_path)
-
-    # Convert to EPUB
     epub_path = output_dir / f"{filename_base}.epub"
-    success = convert_html_to_epub(
-        html_path, epub_path, parsed.subject, parsed.author, parsed.date, cover_path
-    )
 
-    # Clean up
-    html_path.unlink(missing_ok=True)
-    cover_path.unlink(missing_ok=True)
-    shutil.rmtree(image_dir, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="s2k-") as tmp:
+        work = Path(tmp)
+        clean_html, cover_image = download_images(clean_html, work / "images", work)
+        html_path = work / "article.html"
+        html_path.write_text(clean_html, encoding="utf-8")
+        cover_path = work / "cover.jpg"
+        generate_cover(parsed.subject, parsed.author, cover_image, cover_path)
 
-    return epub_path if success else None
+        tmp_epub = work / "book.epub"
+        if not convert_html_to_epub(
+            html_path, tmp_epub, parsed.subject, parsed.author, parsed.date, cover_path
+        ):
+            return None
+
+        # Copy next to the target (bind mounts are another filesystem), then
+        # atomically rename so the feed never serves a half-written file.
+        partial = output_dir / f".{filename_base}.partial"
+        shutil.copyfile(tmp_epub, partial)
+        ts = parsed.date.timestamp()
+        os.utime(partial, (ts, ts))
+        os.replace(partial, epub_path)
+
+    return epub_path
+
+
+# =============================================================================
+# STATE
+# =============================================================================
+
+STATE_FILE = ".state.json"
+STATE_KEEP_DAYS = 400
+
+
+class State:
+    """Per-email processing record, keyed by Message-ID, so Gmail's read flag
+    isn't the source of truth: an issue opened in Gmail is still processed,
+    failures are retried a bounded number of times, and an issue that arrives
+    twice (direct + forwarded) isn't sent to the Kindle twice."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.exists = path.exists()
+        self.records = {}
+        if self.exists:
+            try:
+                self.records = json.loads(path.read_text())
+            except Exception as e:
+                logger.error(f"Unreadable state file {path}, starting empty: {e}")
+
+    def get(self, message_id: str):
+        return self.records.get(message_id)
+
+    def put(self, message_id: str, **fields):
+        rec = self.records.setdefault(message_id, {})
+        rec.update(fields)
+        rec["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.save()
+        return rec
+
+    def is_duplicate(self, message_id: str, subject_key: str) -> bool:
+        return any(
+            mid != message_id
+            and r.get("subject_key") == subject_key
+            and r.get("status") in ("done", "legacy")
+            for mid, r in self.records.items()
+        )
+
+    def pending_kindle(self, max_attempts: int):
+        for mid, r in self.records.items():
+            if (
+                r.get("status") == "done"
+                and not r.get("kindle_sent")
+                and r.get("kindle_attempts", 0) < max_attempts
+            ):
+                yield mid, r
+
+    def save(self):
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=STATE_KEEP_DAYS)).isoformat()
+        self.records = {
+            k: v for k, v in self.records.items() if v.get("updated", cutoff) >= cutoff
+        }
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.records, indent=1, ensure_ascii=False))
+        os.replace(tmp, self.path)
+        self.exists = True
+
+
+def subject_key(subject: str) -> str:
+    s = re.sub(r"^\s*(fw|fwd)\s*:\s*", "", subject, flags=re.I)
+    return re.sub(r"\W+", " ", s).strip().lower()
+
+
+# =============================================================================
+# ALERTS
+# =============================================================================
+
+
+def send_alert(config: Config, subject: str, body: str):
+    """Email the owner about a failure. Best effort: if SMTP itself is broken
+    (e.g. a revoked app password) this fails too, and only the log remains."""
+    to = config.alert_email or config.email_address
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["From"] = config.email_address
+    msg["To"] = to
+    msg["Subject"] = f"[substack-to-kindle] {subject}"
+    try:
+        with smtplib.SMTP(config.smtp_host, config.smtp_port, timeout=30) as server:
+            server.starttls()
+            server.login(config.email_address, config.email_password)
+            server.send_message(msg)
+        logger.info(f"Alert sent: {subject}")
+    except Exception as e:
+        logger.error(f"Could not send alert '{subject}': {e}")
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
+
+
+def decode_subject(msg) -> str:
+    subject = ""
+    for part, charset in email.header.decode_header(msg["Subject"] or ""):
+        subject += part.decode(charset or "utf-8", errors="replace") if isinstance(part, bytes) else str(part)
+    return re.sub(r"^Fw:\s*", "", subject)
+
+
+def try_kindle_send(config: Config, state: State, mid: str, epub_path: Path, title: str):
+    rec = state.get(mid) or {}
+    attempts = rec.get("kindle_attempts", 0) + 1
+    ok = epub_path.exists() and send_to_kindle(config, epub_path, title)
+    state.put(mid, kindle_sent=ok, kindle_attempts=attempts)
+    if not ok and attempts >= config.max_attempts:
+        send_alert(
+            config,
+            f"Kindle send failed: {title}",
+            f"Gave up sending '{title}' to {config.kindle_email} after {attempts} attempts.\n"
+            f"EPUB: {epub_path.name}",
+        )
+    return ok
 
 
 def fetch_and_process(
@@ -784,10 +974,15 @@ def fetch_and_process(
     kindle=False,
     unseen_only=False,
     on_new_epub=None,
+    rebuild=False,
 ):
-    """Fetch emails from Gmail, convert to EPUB, optionally send to Kindle.
-    Marks successfully processed emails as read."""
+    """Fetch Substack emails, convert new ones to EPUB, optionally send to Kindle.
+    Progress lives in output_dir/.state.json; emails are fetched with BODY.PEEK so
+    reading doesn't depend on (or change) Gmail's read flag, except that a
+    processed email is marked read for the inbox's sake."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    state = State(output_dir / STATE_FILE)
+    first_run = not state.exists
 
     mail = imaplib.IMAP4_SSL(config.imap_host, config.imap_port, timeout=30)
     try:
@@ -795,40 +990,82 @@ def fetch_and_process(
         mail.select("INBOX")
 
         email_ids = find_emails(mail, since, unseen_only)
-        if not email_ids:
-            logger.info("No emails to process")
-            return
-
         if limit:
             email_ids = email_ids[-limit:]
 
-        logger.info(f"Found {len(email_ids)} email(s) to process")
-
+        new_epubs = 0
         for eid in email_ids:
-            _, msg_data = mail.fetch(eid, "(RFC822)")
-            msg = email.message_from_bytes(msg_data[0][1])
-
-            if not is_substack_email(msg):
+            # Headers + flags only: cheap, and enough to filter and dedupe.
+            _, data = mail.fetch(eid, "(FLAGS BODY.PEEK[HEADER])")
+            flags = data[0][0].decode(errors="replace")
+            headers = email.message_from_bytes(data[0][1])
+            if not is_substack_email(headers):
                 continue
 
-            try:
-                parsed = parse_email_message(msg)
-                logger.info(f"Processing: {parsed.subject} ({parsed.author})")
+            subject = decode_subject(headers)
+            mid = headers["Message-ID"] or f"<no-id-{hashlib.sha1(data[0][1]).hexdigest()}>"
+            key = subject_key(subject)
+            rec = state.get(mid)
 
+            if first_run and "\\Seen" in flags and not rebuild:
+                # Migrating from the read-flag era: already-read issues were handled.
+                state.put(mid, status="legacy", subject=subject, subject_key=key)
+                continue
+            if rec and not rebuild and (
+                rec.get("status") in ("done", "legacy", "duplicate")
+                or rec.get("attempts", 0) >= config.max_attempts
+            ):
+                continue
+            if not rebuild and state.is_duplicate(mid, key):
+                logger.info(f"Skipping duplicate issue: {subject}")
+                state.put(mid, status="duplicate", subject=subject, subject_key=key)
+                continue
+
+            attempts = (rec or {}).get("attempts", 0) + 1
+            try:
+                _, data = mail.fetch(eid, "(BODY.PEEK[])")
+                parsed = parse_email_message(email.message_from_bytes(data[0][1]))
+                parsed.message_id = mid
+                logger.info(f"Processing: {parsed.subject} ({parsed.author})")
                 epub_path = process_to_epub(parsed, output_dir)
-                if epub_path:
-                    logger.info(f"  Created: {epub_path}")
-                    if kindle and config.kindle_email:
-                        if send_to_kindle(config, epub_path, parsed.subject):
-                            logger.info(f"  Sent to Kindle")
-                    if on_new_epub:
-                        on_new_epub()
-                    # Mark as read so we don't process again
-                    mail.store(eid, "+FLAGS", "\\Seen")
-                else:
-                    logger.info("  Skipped: no content")
             except Exception as e:
                 logger.error(f"  Error: {e}")
+                epub_path = None
+
+            if not epub_path:
+                status = "failed" if attempts >= config.max_attempts else "retry"
+                state.put(mid, status=status, attempts=attempts, subject=subject, subject_key=key)
+                logger.warning(f"  No EPUB (attempt {attempts}/{config.max_attempts})")
+                if status == "failed":
+                    send_alert(config, f"Conversion failed: {subject}",
+                               f"Gave up converting '{subject}' after {attempts} attempts.")
+                continue
+
+            logger.info(f"  Created: {epub_path.name}")
+            old = (rec or {}).get("epub")
+            if old and old != epub_path.name:
+                (output_dir / old).unlink(missing_ok=True)
+            state.put(mid, status="done", attempts=attempts, subject=subject,
+                      subject_key=key, epub=epub_path.name,
+                      kindle_sent=(rec or {}).get("kindle_sent", False) if rebuild else False,
+                      kindle_attempts=0)
+            new_epubs += 1
+            mail.store(eid, "+FLAGS", "\\Seen")
+            if kindle and config.kindle_email and not state.get(mid).get("kindle_sent"):
+                try_kindle_send(config, state, mid, epub_path, parsed.subject)
+
+        # Retry earlier Kindle sends that failed.
+        if kindle and config.kindle_email:
+            for mid, rec in list(state.pending_kindle(config.max_attempts)):
+                if rec.get("kindle_attempts", 0) == 0:
+                    continue  # just created above and not meant to be sent
+                logger.info(f"Retrying Kindle send: {rec.get('subject')}")
+                try_kindle_send(config, state, mid, output_dir / rec["epub"], rec.get("subject", ""))
+
+        if new_epubs and on_new_epub:
+            on_new_epub()
+        if not new_epubs:
+            logger.info("No new emails to process")
     finally:
         try:
             mail.logout()
@@ -841,11 +1078,12 @@ def main():
         description="Substack to Kindle processor",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
-  python processor.py --daemon                 # poll for unseen emails forever
+  python processor.py --daemon                 # poll forever (last LOOKBACK_DAYS)
   python processor.py --daemon --kindle        # poll and send to Kindle
   python processor.py --unseen                 # process unseen emails once
   python processor.py --unseen --kindle        # process unseen, send to Kindle
   python processor.py -n 3                     # fetch last 3 emails
+  python processor.py -n 5 --rebuild           # rebuild last 5 EPUBs (no resend)
   python processor.py --since 2025-01-01       # fetch emails since date
 """,
     )
@@ -860,18 +1098,20 @@ def main():
     )
     parser.add_argument("--kindle", action="store_true", help="Send EPUBs to Kindle")
     parser.add_argument(
+        "--rebuild", action="store_true",
+        help="Rebuild EPUBs even if already processed (Kindle copies aren't re-sent)",
+    )
+    parser.add_argument(
         "--output-dir", default="./epubs", help="Output directory (default: ./epubs)"
     )
     parser.add_argument(
-        "--daemon", action="store_true", help="Run as daemon polling for unseen emails"
+        "--daemon", action="store_true", help="Run as daemon polling for new emails"
     )
     args = parser.parse_args()
 
-    # Require at least one fetch mode
     if not args.daemon and not args.unseen and not args.since and not args.limit:
         parser.error("Specify a mode: --daemon, --unseen, --since DATE, or -n N")
 
-    # Shared setup for fetch/daemon
     config = Config.from_env()
     if not config.email_address or not config.email_password:
         print(
@@ -886,47 +1126,57 @@ def main():
     output_dir = Path(args.output_dir)
     since = datetime.strptime(args.since, "%Y-%m-%d") if args.since else None
 
-    # Mode 2: Daemon — poll for unseen emails forever
+    def refresh_feed():
+        if config.feed_port:
+            prune_old_epubs(output_dir, config.retention_days)
+            write_opds_feed(output_dir, config.feed_title, config.feed_max_entries)
+
     if args.daemon:
         logger.info(
             f"Starting daemon, checking every {config.check_interval}s, kindle={args.kindle}"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+        last_ok = {"t": time.time()}
 
-        def refresh_feed():
-            if config.feed_port:
-                prune_old_epubs(output_dir, config.retention_days)
-                write_opds_feed(output_dir, config.feed_title, config.feed_max_entries)
+        def health():
+            age = time.time() - last_ok["t"]
+            ok = age < 3 * config.check_interval + 120
+            return ok, f"{'ok' if ok else 'stale'}: last successful poll {int(age)}s ago"
 
         if config.feed_port:
             refresh_feed()
-            start_feed_server(output_dir, config.feed_port)
+            start_feed_server(output_dir, config.feed_port, health=health)
 
         consecutive_errors = 0
         max_consecutive_errors = 5
         while True:
             try:
+                lookback = since or (datetime.now() - timedelta(days=config.lookback_days))
                 fetch_and_process(
                     config,
                     output_dir,
-                    since=since,
+                    since=lookback,
                     limit=args.limit,
                     kindle=args.kindle,
-                    unseen_only=True,
                     on_new_epub=refresh_feed,
                 )
                 refresh_feed()  # also prunes expired issues on quiet days
                 consecutive_errors = 0
+                last_ok["t"] = time.time()
             except Exception as e:
                 consecutive_errors += 1
                 logger.error(f"Error ({consecutive_errors}/{max_consecutive_errors}): {e}")
                 if consecutive_errors >= max_consecutive_errors:
                     logger.critical("Too many consecutive errors, exiting for restart")
+                    send_alert(
+                        config,
+                        "Daemon stopped after repeated errors",
+                        f"{consecutive_errors} consecutive errors; last: {e}\n"
+                        "The container will restart and try again.",
+                    )
                     sys.exit(1)
-            sleep = config.check_interval * (2 ** consecutive_errors)
-            time.sleep(sleep)
+            time.sleep(config.check_interval * (2 ** consecutive_errors))
 
-    # Mode 3: One-shot fetch
     else:
         fetch_and_process(
             config,
@@ -935,6 +1185,8 @@ def main():
             limit=args.limit,
             kindle=args.kindle,
             unseen_only=args.unseen,
+            on_new_epub=refresh_feed,
+            rebuild=args.rebuild,
         )
         print(f"\nDone! EPUBs saved to: {output_dir}")
 

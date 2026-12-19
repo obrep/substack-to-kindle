@@ -711,11 +711,25 @@ def is_substack_email(msg) -> bool:
     if "substack" not in from_header and "substack" not in refs:
         return False
 
-    # Filter out transactional emails
-    if "your payment receipt" in subject or "verification code" in subject:
+    # Direct Substack emails are tagged by Mailgun: issues are "post" and carry a
+    # List-Post link to the article; receipts ("subscription-receipt"), login codes
+    # and sign-in alerts ("login") don't, whatever their subject says.
+    mailgun_tag = (msg.get("X-Mailgun-Tag", "") or "").strip().lower()
+    if mailgun_tag:
+        return mailgun_tag == "post" or bool(msg.get("List-Post"))
+
+    # Forwarded emails (Fw:) lose the original headers: fall back to the subject.
+    if any(s in subject for s in TRANSACTIONAL_SUBJECTS):
         return False
 
     return True
+
+
+TRANSACTIONAL_SUBJECTS = (
+    "your payment receipt",
+    "verification code",
+    "did you just sign in",
+)
 
 
 def make_filename(parsed: ParsedEmail) -> str:

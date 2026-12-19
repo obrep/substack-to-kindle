@@ -9,3 +9,8 @@ dependencies = [
     "python-dotenv>=1.2.1",
     "Pillow>=12.1.1",
 ]
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = ["pytest>=8"]

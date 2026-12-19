@@ -138,7 +138,39 @@ class SubstackCleaner:
                 img["src"] = src.split("?")[0] if "substackcdn" not in src else src
             if alt:
                 img["alt"] = alt
-            img["style"] = "max-width: 100%; height: auto;"
+        return self
+
+    def unwrap_layout_tables(self) -> "SubstackCleaner":
+        """Substack emails wrap images, buttons and captions in layout tables.
+        Unwrap any table whose cells hold no real tabular data (<= 1 non-empty cell
+        per row, or containing images), so e-readers can reflow and zoom images."""
+        for table in list(self.soup.find_all("table"))[::-1]:
+            if table.parent is None:
+                continue
+            rows = table.find_all("tr")
+            is_layout = table.find("img") is not None or all(
+                sum(1 for c in r.find_all(["td", "th"]) if c.get_text(strip=True)) <= 1
+                for r in rows
+            )
+            if not is_layout:
+                continue
+            for tag in table.find_all(["thead", "tbody", "tfoot", "tr", "td", "th"]):
+                if not tag.get_text(strip=True) and not tag.find("img"):
+                    tag.decompose()
+                else:
+                    tag.name = "div"
+            table.name = "div"
+        return self
+
+    KEEP_ATTRS = {"src", "alt", "href", "colspan", "rowspan", "start", "type"}
+
+    def strip_presentation(self) -> "SubstackCleaner":
+        """Drop inline styles, classes and legacy presentational attributes so the
+        reader's own font, alignment, colour and spacing settings apply."""
+        for tag in self.soup.find_all(True):
+            tag.attrs = {k: v for k, v in tag.attrs.items() if k in self.KEEP_ATTRS}
+            if tag.name in ("font", "center"):
+                tag.unwrap()
         return self
 
     def strip_hyperlinks(self) -> "SubstackCleaner":
@@ -154,6 +186,8 @@ class SubstackCleaner:
             .extract_content()
             .simplify_images()
             .strip_hyperlinks()
+            .unwrap_layout_tables()
+            .strip_presentation()
         )
 
     def get_clean_html(self, title: str = "Newsletter") -> str:
@@ -166,13 +200,15 @@ class SubstackCleaner:
     <meta charset="utf-8">
     <title>{title}</title>
     <style>
-        body {{ font-family: Georgia, serif; line-height: 1.6; margin: 2em; max-width: 40em; }}
-        img {{ max-width: 100%; height: auto; display: block; margin: 1em 0; }}
-        blockquote {{ border-left: 3px solid #ccc; margin-left: 0; padding-left: 1em; color: #444; font-style: italic; }}
-        pre, code {{ font-family: monospace; background: #f5f5f5; padding: 0.2em; }}
-        pre {{ padding: 1em; overflow-x: auto; white-space: pre-wrap; }}
-        h1, h2, h3 {{ line-height: 1.3; }}
-        hr {{ border: none; border-top: 1px solid #ccc; margin: 2em 0; }}
+        /* No fonts, colours, alignment or line-height: the e-reader's settings apply. */
+        img {{ max-width: 100%; height: auto; display: block; margin: 1em auto; }}
+        figure {{ margin: 1em 0; }}
+        figcaption {{ font-size: 0.85em; font-style: italic; text-align: center; }}
+        blockquote {{ margin: 1em 0 1em 1em; padding-left: 0.8em; border-left: 2px solid #000; font-style: italic; }}
+        pre, code {{ font-family: monospace; }}
+        pre {{ white-space: pre-wrap; }}
+        h1, h2, h3, h4 {{ line-height: 1.25; }}
+        hr {{ border: none; border-top: 1px solid #000; margin: 2em 0; }}
     </style>
 </head>
 <body>

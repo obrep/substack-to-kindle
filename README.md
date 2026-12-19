@@ -28,8 +28,7 @@ cp .env.example .env  # fill in credentials
 ### Docker
 
 ```bash
-docker build -t substack-kindle .
-docker run -d --restart unless-stopped --env-file .env substack-kindle
+docker compose up -d --build   # set PUID/PGID in .env to the owner of ./output
 ```
 
 ## Usage
@@ -72,6 +71,27 @@ uv run processor.py --since 2025-01-01
 | `FEED_MAX_ENTRIES` | Newest N issues listed in the feed (default: 30) |
 | `RETENTION_DAYS` | Delete EPUBs older than N days when the feed is on (default: 0 = keep) |
 | `PUID` / `PGID` | Host user/group that owns `./output` (docker-compose only) |
+| `LOOKBACK_DAYS` | Daemon re-checks emails from the last N days (default: 7) |
+| `MAX_ATTEMPTS` | Conversion / Kindle-send attempts per email before giving up (default: 3) |
+| `ALERT_EMAIL` | Failure alerts go here (default: `EMAIL_ADDRESS`) |
+
+## State and filtering
+
+- Progress is kept in `output/.state.json` (keyed by Message-ID), not in Gmail's read flag.
+  Reading an issue in Gmail first doesn't stop it being processed; failed conversions and
+  Kindle sends are retried up to `MAX_ATTEMPTS`, then you get an alert email; an issue that
+  arrives both directly and forwarded is sent once. On the very first run, emails already
+  marked read are recorded as handled (`legacy`), so nothing is re-sent.
+- Direct Substack emails are kept only if `X-Mailgun-Tag: post` or a `List-Post` header is
+  present (drops receipts, login codes, sign-in alerts). Forwarded emails fall back to subject rules.
+- `python processor.py -n 5 --rebuild` regenerates the latest EPUBs without re-sending them.
+- The feed server also answers `/health` (503 if the last successful poll is stale).
+
+## Tests
+
+```bash
+uv run pytest
+```
 
 ## OPDS feed (CrossPoint and other OPDS readers)
 

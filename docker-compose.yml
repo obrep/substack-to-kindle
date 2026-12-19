@@ -7,6 +7,10 @@ services:
     container_name: substack-to-kindle
     restart: always
     network_mode: host
+    # Run as the owner of ./output so EPUBs persist on the host (set PUID/PGID in .env)
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      - HOME=/tmp  # calibre needs a writable home when PUID has no passwd entry
     env_file:
       - .env
     volumes:

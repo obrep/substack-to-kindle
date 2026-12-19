@@ -8,6 +8,7 @@ Sends Substack newsletters to your Kindle as EPUBs with generated cover images.
 2. Extracts article content from `div.body.markup`, discards all chrome
 3. Downloads images, generates a cover (title + first image + author)
 4. Converts to EPUB via Calibre, sends to Kindle
+5. Optionally publishes the EPUBs as an OPDS feed for e-readers that pull over Wi-Fi (e.g. CrossPoint)
 
 ## Setup
 
@@ -66,3 +67,19 @@ uv run processor.py --since 2025-01-01
 | `EMAIL_PASSWORD` | Gmail [App Password](https://myaccount.google.com/apppasswords) |
 | `KINDLE_EMAIL` | Your Kindle email |
 | `CHECK_INTERVAL` | Seconds between checks (default: 300) |
+| `FEED_PORT` | Daemon serves an OPDS feed on this port (default: 0 = off) |
+| `FEED_TITLE` | Feed title (default: Newsletters) |
+| `FEED_MAX_ENTRIES` | Newest N issues listed in the feed (default: 30) |
+| `RETENTION_DAYS` | Delete EPUBs older than N days when the feed is on (default: 0 = keep) |
+| `PUID` / `PGID` | Host user/group that owns `./output` (docker-compose only) |
+
+## OPDS feed (CrossPoint and other OPDS readers)
+
+With `FEED_PORT` set, the daemon writes `opds.xml` next to the EPUBs in `--output-dir`
+(Docker: `./output`) and serves that folder over plain HTTP, LAN-only, no auth:
+
+- Feed: `http://<host>:<FEED_PORT>/opds` (also `/` and `/opds.xml`)
+- Only `opds.xml` and `*.epub` are served; no directory listings
+- Links are root-relative (`/name.epub`) because CrossPoint appends relative hrefs to the feed URL
+
+On CrossPoint add it under Settings → OPDS servers (or in `/.crosspoint/opds.json`).

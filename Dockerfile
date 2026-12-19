@@ -7,4 +7,4 @@ COPY processor.py .
 RUN mkdir -p /data/epubs
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app /data
 USER appuser
-CMD ["python", "-u", "processor.py", "--daemon", "--kindle"]
+CMD ["python", "-u", "processor.py", "--daemon", "--kindle", "--output-dir", "/app/output"]

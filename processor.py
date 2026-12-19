@@ -11,10 +11,15 @@ Usage:
     python processor.py --unseen                 # process unseen emails once
     python processor.py -n 3 --kindle            # fetch last 3, send to Kindle
     python processor.py --since 2025-01-01       # fetch emails since date
+
+With FEED_PORT set, the daemon also serves the output directory as an OPDS
+catalog (http://<host>:<FEED_PORT>/opds.xml) for e-readers that pull books
+over Wi-Fi, and deletes EPUBs older than RETENTION_DAYS.
 """
 
 import argparse
 import email
+import functools
 import hashlib
 import imaplib
 import logging
@@ -24,10 +29,16 @@ import shutil
 import smtplib
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -62,6 +73,10 @@ class Config:
     kindle_email: str = ""
     check_interval: int = 300
     epub_dir: Path = Path("/data/epubs")
+    feed_port: int = 0  # 0 = don't serve an OPDS feed
+    feed_title: str = "Newsletters"
+    feed_max_entries: int = 30
+    retention_days: int = 0  # 0 = keep EPUBs forever
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -75,6 +90,10 @@ class Config:
             kindle_email=os.environ.get("KINDLE_EMAIL", ""),
             check_interval=int(os.environ.get("CHECK_INTERVAL", "300")),
             epub_dir=Path(os.environ.get("EPUB_DIR", "/data/epubs")),
+            feed_port=int(os.environ.get("FEED_PORT", "0")),
+            feed_title=os.environ.get("FEED_TITLE", "Newsletters"),
+            feed_max_entries=int(os.environ.get("FEED_MAX_ENTRIES", "30")),
+            retention_days=int(os.environ.get("RETENTION_DAYS", "0")),
         )
 
 
@@ -504,6 +523,124 @@ def send_to_kindle(config: Config, epub_path: Path, title: str) -> bool:
 
 
 # =============================================================================
+# OPDS FEED
+# =============================================================================
+
+OPDS_ACQ_TYPE = "application/atom+xml;profile=opds-catalog;kind=acquisition"
+FEED_FILE = "opds.xml"
+_feed_lock = threading.Lock()
+
+
+def read_epub_metadata(epub_path: Path):
+    """Return (title, author) from the EPUB's OPF, falling back to the filename."""
+    title, author = epub_path.stem, ""
+    try:
+        with zipfile.ZipFile(epub_path) as zf:
+            container = ET.fromstring(zf.read("META-INF/container.xml"))
+            rootfile = container.find(".//{*}rootfile")
+            opf = ET.fromstring(zf.read(rootfile.get("full-path")))
+            t = opf.find(".//{http://purl.org/dc/elements/1.1/}title")
+            a = opf.find(".//{http://purl.org/dc/elements/1.1/}creator")
+            if t is not None and t.text:
+                title = t.text.strip()
+            if a is not None and a.text:
+                author = a.text.strip()
+    except Exception as e:
+        logger.warning(f"Could not read metadata from {epub_path.name}: {e}")
+    return title, author
+
+
+def prune_old_epubs(output_dir: Path, retention_days: int):
+    if retention_days <= 0:
+        return
+    cutoff = time.time() - retention_days * 86400
+    for epub in output_dir.glob("*.epub"):
+        if epub.stat().st_mtime < cutoff:
+            epub.unlink(missing_ok=True)
+            logger.info(f"Pruned old EPUB: {epub.name}")
+
+
+def write_opds_feed(output_dir: Path, title: str, max_entries: int):
+    """Write an OPDS acquisition feed listing the newest EPUBs in output_dir."""
+    with _feed_lock:
+        epubs = sorted(
+            output_dir.glob("*.epub"), key=lambda p: p.stat().st_mtime, reverse=True
+        )[:max_entries]
+
+        def iso(ts: float) -> str:
+            return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        now = iso(time.time())
+        entries = []
+        for epub in epubs:
+            book_title, author = read_epub_metadata(epub)
+            href = "/" + urllib.parse.quote(epub.name)
+            updated = iso(epub.stat().st_mtime)
+            author_xml = (
+                f"<author><name>{escape(author)}</name></author>" if author else ""
+            )
+            entries.append(f"""  <entry>
+    <title>{escape(book_title)}</title>
+    {author_xml}
+    <id>urn:newsletter:{escape(href.lstrip("/"))}</id>
+    <updated>{updated}</updated>
+    <link rel="http://opds-spec.org/acquisition" href="{href}" type="application/epub+zip"/>
+  </entry>""")
+
+        feed = f"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
+  <id>urn:newsletters:feed</id>
+  <title>{escape(title)}</title>
+  <updated>{now}</updated>
+  <link rel="self" href="/{FEED_FILE}" type="{OPDS_ACQ_TYPE}"/>
+  <link rel="start" href="/{FEED_FILE}" type="{OPDS_ACQ_TYPE}"/>
+{chr(10).join(entries)}
+</feed>
+"""
+        tmp = output_dir / f".{FEED_FILE}.tmp"
+        tmp.write_text(feed, encoding="utf-8")
+        tmp.replace(output_dir / FEED_FILE)
+        logger.debug(f"Wrote OPDS feed with {len(entries)} entries")
+
+
+class FeedRequestHandler(SimpleHTTPRequestHandler):
+    """Serves opds.xml and EPUBs only; no directory listings."""
+
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".epub": "application/epub+zip",
+        ".xml": OPDS_ACQ_TYPE,
+    }
+
+    def do_GET(self):
+        if self.path.split("?")[0] in ("/", "/opds", "/opds/"):
+            self.path = "/" + FEED_FILE
+        name = urllib.parse.unquote(self.path.split("?")[0]).lstrip("/")
+        if "/" in name or not (name == FEED_FILE or name.endswith(".epub")):
+            self.send_error(404)
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def list_directory(self, path):
+        self.send_error(404)
+        return None
+
+    def log_message(self, format, *args):
+        logger.info("feed %s - %s" % (self.address_string(), format % args))
+
+
+def start_feed_server(output_dir: Path, port: int):
+    handler = functools.partial(FeedRequestHandler, directory=str(output_dir))
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info(f"Serving OPDS feed on http://0.0.0.0:{port}/{FEED_FILE}")
+    return server
+
+
+# =============================================================================
 # IMAP HELPERS
 # =============================================================================
 
@@ -596,6 +733,7 @@ def fetch_and_process(
     limit=None,
     kindle=False,
     unseen_only=False,
+    on_new_epub=None,
 ):
     """Fetch emails from Gmail, convert to EPUB, optionally send to Kindle.
     Marks successfully processed emails as read."""
@@ -633,6 +771,8 @@ def fetch_and_process(
                     if kindle and config.kindle_email:
                         if send_to_kindle(config, epub_path, parsed.subject):
                             logger.info(f"  Sent to Kindle")
+                    if on_new_epub:
+                        on_new_epub()
                     # Mark as read so we don't process again
                     mail.store(eid, "+FLAGS", "\\Seen")
                 else:
@@ -701,6 +841,17 @@ def main():
         logger.info(
             f"Starting daemon, checking every {config.check_interval}s, kindle={args.kindle}"
         )
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        def refresh_feed():
+            if config.feed_port:
+                prune_old_epubs(output_dir, config.retention_days)
+                write_opds_feed(output_dir, config.feed_title, config.feed_max_entries)
+
+        if config.feed_port:
+            refresh_feed()
+            start_feed_server(output_dir, config.feed_port)
+
         consecutive_errors = 0
         max_consecutive_errors = 5
         while True:
@@ -712,7 +863,9 @@ def main():
                     limit=args.limit,
                     kindle=args.kindle,
                     unseen_only=True,
+                    on_new_epub=refresh_feed,
                 )
+                refresh_feed()  # also prunes expired issues on quiet days
                 consecutive_errors = 0
             except Exception as e:
                 consecutive_errors += 1
